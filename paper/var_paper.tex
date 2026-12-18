@@ -1,0 +1,308 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,graphicx,float,caption,enumitem}
+\usepackage[table]{xcolor}
+\usepackage{tcolorbox}
+\usepackage{hyperref}
+\usepackage{setspace}
+\setstretch{1.12}
+\hypersetup{colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black,citecolor=blue!50!black}
+\captionsetup{font=small,labelfont=bf}
+\newtcolorbox{intuition}{colback=blue!4,colframe=blue!40!black,title=Intuition,fonttitle=\bfseries\small,boxrule=0.5pt,left=6pt,right=6pt}
+\newtcolorbox{pitfall}{colback=red!4,colframe=red!50!black,title=Common trap,fonttitle=\bfseries\small,boxrule=0.5pt,left=6pt,right=6pt}
+\newcommand{\VaR}{\mathrm{VaR}}
+
+\title{\textbf{Which Value-at-Risk Model Survives Backtesting?\\A Horse Race on the NIFTY 50, 2017--2025}}
+\author{Harsahib\\[2pt]\small B.A.\ (Hons.) Economics, SGGSCC, University of Delhi}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent I compare five one-day Value-at-Risk (VaR) models on the NIFTY 50 index: historical simulation (HS), the normal variance--covariance model, RiskMetrics EWMA, GARCH(1,1) with Student-$t$ innovations, and filtered historical simulation (FHS). Each is estimated on a rolling 500-day window and tested out-of-sample on the same 2{,}207 trading days (January 2017 to December 2025) at the 95\% and 99\% levels. Models are judged with the Kupiec proportion-of-failures test, the Christoffersen independence and conditional-coverage tests, the Basel traffic-light zones and quantile loss. Three findings stand out. First, plain HS has the right \emph{number} of exceptions but they arrive in clusters, so it fails the independence test decisively. Second, the models that assume normal innovations, or a thin-tailed parametric $t$, under-estimate tail risk at 99\%. Third, FHS is the only model that is not rejected on conditional coverage at either level, and it does so with a 17\% lower average 99\% VaR than HS. The 2020 COVID crash puts every model in the Basel red zone, a reminder that all backtests have limited power and that ``passing'' is not the same as ``correct''.
+\end{abstract}
+
+\section{Introduction}
+Value-at-Risk answers a simple question: \emph{what loss will we not exceed on a typical bad day?} It is the quantity that banks report, that regulators use to set market-risk capital under the Basel framework, and that risk managers are tested on. Its weakness is that it is only as good as the model behind it. The practical questions are therefore: which model should a desk use, and how do we know whether it works?
+
+This paper answers both on Indian equity data. The contribution is deliberately modest and transparent: a like-for-like comparison of five standard models, on identical test days, with a complete and reproducible backtesting pipeline. Section~\ref{sec:theory} sets out the theory (what VaR is, what the data look like, how each model works and how backtests work). Section~\ref{sec:data} describes the data and design, Section~\ref{sec:results} the results, and Section~\ref{sec:discussion} the interpretation and limitations. All code and data are in the accompanying GitHub repository.
+
+\section{Theory}\label{sec:theory}
+
+\subsection{What VaR is}
+Let $r_t=\ln(P_t/P_{t-1})$ be the daily log return and let the loss be $L_t=-r_t$. The one-day VaR at confidence level $1-p$ is the smallest number such that the probability of a loss exceeding it is at most $p$:
+\begin{equation}
+\Pr\!\big(L_{t}>\VaR_t^{\,p}\;\big|\;\mathcal{F}_{t-1}\big)=p
+\quad\Longleftrightarrow\quad
+\VaR_t^{\,p}=-F_{r_t\mid\mathcal F_{t-1}}^{-1}(p),
+\label{eq:var}
+\end{equation}
+where $\mathcal F_{t-1}$ is the information available at the end of day $t-1$. So VaR is simply a \emph{quantile of the conditional return distribution}, with the sign flipped so that it is reported as a positive loss. A 99\% VaR of 2.3\% means: on 99 days out of 100, the index should not fall by more than 2.3\%.
+
+\begin{intuition}
+Every VaR model is a recipe for estimating one number, the $p$-th percentile of tomorrow's return distribution. The five models differ only in two choices: (i) what \emph{shape} to assume for the distribution, and (ii) how fast to \emph{update} the scale of the distribution as new information arrives.
+\end{intuition}
+
+\paragraph{Limits of VaR.} VaR says nothing about how bad losses are \emph{beyond} the threshold, and it is not subadditive in general (the VaR of a combined portfolio can exceed the sum of the parts), so it is not a coherent risk measure in the sense of Artzner et al.\ (1999). Expected Shortfall (ES), the average loss given that VaR is breached, fixes both and has replaced VaR for market-risk capital under the Fundamental Review of the Trading Book. VaR remains the standard object for backtesting, because exceptions are directly observable while ES is not elicitable on its own. This paper therefore studies VaR, and I flag ES as the natural extension.
+
+\subsection{Stylised facts that the models must handle}
+Financial returns share a set of empirical regularities. Figure~\ref{fig:facts} and the statistics below show that NIFTY 50 returns have them all.
+\begin{itemize}[nosep]
+\item \textbf{Fat tails.} Over 2015--2025 the daily returns have skewness $-1.36$ and kurtosis $23.5$ (excess kurtosis $20.5$; the normal has $0$). The Jarque--Bera test rejects normality with $p<0.001$.
+\item \textbf{Volatility clustering.} Returns are nearly uncorrelated, but \emph{squared} returns are strongly autocorrelated (Ljung--Box statistic at 10 lags: $1{,}655$ for $r_t^2$, against $66$ for $r_t$; both $p<0.001$). Calm and turbulent periods come in spells.
+\item \textbf{Negative skew.} The worst day ($-13.9\%$, 23 March 2020) is far larger in magnitude than the best ($+8.4\%$).
+\end{itemize}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\textwidth]{../figures/fig1_returns_vol.png}\\[4pt]
+\includegraphics[width=0.92\textwidth]{../figures/fig2_fat_tails.png}
+\caption{NIFTY 50 returns and 60-day rolling annualised volatility (top), and normal Q--Q plot and histogram (bottom). Volatility clustering and fat tails are both clearly visible.}
+\label{fig:facts}
+\end{figure}
+
+\begin{intuition}
+Fat tails mean a ``1-in-100'' day is much worse than a normal model thinks. Volatility clustering means that \emph{yesterday's turbulence is informative about today's risk}. A good VaR model must respect the first and react quickly to the second.
+\end{intuition}
+
+\subsection{The five models}
+All models use a rolling window of $W=500$ days (about two years) ending on day $t-1$, and forecast the quantile for day $t$.
+
+\paragraph{(1) Historical simulation (HS).} Take the 500 past returns, sort them, and read off the empirical $p$-quantile:
+\begin{equation}
+\widehat{\VaR}^{\,p}_t=-\,\widehat q_p\big(r_{t-W},\dots,r_{t-1}\big).
+\end{equation}
+\emph{Assumptions:} returns are i.i.d.\ draws from one stable distribution. \emph{Strength:} no distributional assumption, so it inherits fat tails and skew from the data. \emph{Weakness:} it reacts slowly. After a crash, the VaR only rises when the crash enters the window and stays high for exactly 500 days after, until the crash drops out (the ``ghost effect'' visible in Figure~\ref{fig:var}).
+
+\paragraph{(2) Normal variance--covariance.} Assume $r_t\sim\mathcal N(\mu,\sigma^2)$ with $\mu,\sigma$ estimated from the window:
+\begin{equation}
+\widehat{\VaR}^{\,p}_t=-\big(\hat\mu+\hat\sigma\,z_p\big),\qquad z_{0.05}=-1.645,\; z_{0.01}=-2.326.
+\end{equation}
+\emph{Strength:} simple, needs very little data. \emph{Weakness:} ignores fat tails (so it is too small at 99\%) and treats volatility as constant.
+
+\paragraph{(3) EWMA (RiskMetrics).} Let the variance be an exponentially weighted average of past squared returns,
+\begin{equation}
+\sigma_t^2=\lambda\,\sigma_{t-1}^2+(1-\lambda)\,r_{t-1}^2,\qquad \lambda=0.94,
+\qquad
+\widehat{\VaR}^{\,p}_t=-\sigma_t\,z_p .
+\end{equation}
+Recent returns get the most weight (a shock's weight halves roughly every 11 days), so volatility estimates adapt quickly. \emph{Weakness:} still assumes normal innovations, and EWMA is an integrated GARCH with no mean-reversion in variance: after a shock, volatility is forecast to stay high forever.
+
+\paragraph{(4) GARCH(1,1) with Student-$t$ innovations.} GARCH adds a long-run variance level to which volatility mean-reverts:
+\begin{equation}
+r_t=\mu+\varepsilon_t,\quad \varepsilon_t=\sigma_t z_t,\quad
+\sigma_t^2=\omega+\alpha\,\varepsilon_{t-1}^2+\beta\,\sigma_{t-1}^2,
+\quad z_t\sim t_\nu\ \text{(standardised to unit variance)}.
+\end{equation}
+Here $\alpha$ measures how strongly yesterday's shock raises today's variance, and $\beta$ how persistent variance is; $\alpha+\beta<1$ guarantees mean reversion to $\omega/(1-\alpha-\beta)$. The $t$ distribution with $\nu$ degrees of freedom has fatter tails than the normal. The VaR is
+\begin{equation}
+\widehat{\VaR}^{\,p}_t=-\Big(\hat\mu+\hat\sigma_t\,t_\nu^{-1}(p)\sqrt{\tfrac{\nu-2}{\nu}}\Big).
+\end{equation}
+The factor $\sqrt{(\nu-2)/\nu}$ rescales the $t$ quantile to unit variance. Parameters are estimated by maximum likelihood on each window, re-estimated every 20 days.
+
+\begin{pitfall}
+A $t$ distribution is fatter-tailed than a normal \emph{far out}, but \emph{closer in} it is slightly narrower once scaled to unit variance. For $\nu=9$ (the average estimate here) the 5\% quantile is $1.617$ against the normal's $1.645$, while the 1\% quantile is $2.49$ against $2.33$. So a GARCH-$t$ VaR can be \emph{lower} than a normal VaR at 95\% and higher at 99\%.
+\end{pitfall}
+
+\paragraph{(5) Filtered historical simulation (FHS).} FHS (Barone-Adesi, Giannopoulos and Vosper, 1999) combines the previous two ideas. Fit a GARCH model, then divide each past return by its fitted volatility to obtain \emph{standardised residuals} $\hat z_s=\hat\varepsilon_s/\hat\sigma_s$, which should be roughly i.i.d.\ Take the empirical $p$-quantile of these residuals and rescale it by tomorrow's forecast volatility:
+\begin{equation}
+\widehat{\VaR}^{\,p}_t=-\Big(\hat\mu+\hat\sigma_t\;\widehat q_p(\hat z_{t-W},\dots,\hat z_{t-1})\Big).
+\end{equation}
+
+\begin{intuition}
+GARCH tells us \emph{how wide} the distribution is today. The standardised residuals tell us \emph{what shape} it has, without assuming a formula. FHS keeps HS's data-driven tails and fixes HS's slow reaction to volatility.
+\end{intuition}
+
+\subsection{Backtesting theory}\label{sec:bt}
+Define the \emph{exception indicator} $I_t=\mathbf 1\{r_t<-\widehat{\VaR}^{\,p}_t\}$. If the model is correct, $I_t$ must satisfy two properties jointly (Christoffersen, 1998):
+\begin{enumerate}[nosep]
+\item \textbf{Unconditional coverage:} $\Pr(I_t=1)=p$, i.e.\ the right \emph{number} of exceptions.
+\item \textbf{Independence:} $I_t$ is independent of $I_{t-1},I_{t-2},\dots$, i.e.\ exceptions do not \emph{cluster}.
+\end{enumerate}
+Together these say $I_t\sim\text{i.i.d.\ Bernoulli}(p)$, which is the same as saying the number of exceptions in $T$ days is Binomial$(T,p)$.
+
+\paragraph{Kupiec proportion-of-failures (POF) test.} With $x$ exceptions in $T$ days and observed rate $\hat p=x/T$, compare the likelihood under the model's claim $p$ with the best possible likelihood at $\hat p$:
+\begin{equation}
+LR_{\text{pof}}=-2\ln\frac{(1-p)^{T-x}\,p^{x}}{(1-\hat p)^{T-x}\,\hat p^{x}}\;\overset{a}{\sim}\;\chi^2(1).
+\end{equation}
+Large values mean the exception rate is too far from $p$ (too many \emph{or} too few).
+
+\paragraph{Christoffersen independence test.} Model $I_t$ as a first-order Markov chain with transition probabilities $\pi_{01}=\Pr(I_t=1\mid I_{t-1}=0)$ and $\pi_{11}=\Pr(I_t=1\mid I_{t-1}=1)$. Let $n_{ij}$ be the number of days with $I_{t-1}=i,\,I_t=j$. Under independence, $\pi_{01}=\pi_{11}=\pi$:
+\begin{equation}
+LR_{\text{ind}}=-2\ln\frac{(1-\pi)^{n_{00}+n_{10}}\pi^{\,n_{01}+n_{11}}}{(1-\pi_{01})^{n_{00}}\pi_{01}^{\,n_{01}}(1-\pi_{11})^{n_{10}}\pi_{11}^{\,n_{11}}}\;\overset{a}{\sim}\;\chi^2(1).
+\end{equation}
+Intuitively: is the chance of an exception after an exception ($\pi_{11}$) different from the chance after a calm day ($\pi_{01}$)?
+
+\paragraph{Conditional coverage.} The joint test is $LR_{\text{cc}}=LR_{\text{pof}}+LR_{\text{ind}}\sim\chi^2(2)$. I use it as the main decision rule, rejecting at the 5\% level.
+
+\begin{pitfall}
+Kupiec and Christoffersen test different things. A model can pass Kupiec and fail Christoffersen (right count, bad timing) and vice versa. Counting exceptions alone is not enough, because a risk model that is wrong for a whole crisis month is dangerous even if its yearly total looks fine.
+\end{pitfall}
+
+\paragraph{Basel traffic light.} Under the Basel internal-models approach, the number of 99\% exceptions in the last 250 trading days determines the capital multiplier: green zone 0--4, yellow 5--9, red 10 or more.
+
+\paragraph{Quantile loss.} As a second yardstick that does not rely on hypothesis tests, I report the mean tick loss $\frac1T\sum_t(p-\mathbf 1\{r_t<q_t\})(r_t-q_t)$ with $q_t=-\widehat{\VaR}_t^{\,p}$. It is the loss function for which the true quantile is the optimal forecast, so lower is better.
+
+\paragraph{Power.} At the 99\% level one expects only $0.01\times2207\approx22$ exceptions with a standard deviation of about $4.7$. A test with so few events has low power: a model with a true exception rate of 1.4\% may well pass. This is the central caveat for all conclusions below.
+
+\section{Data and design}\label{sec:data}
+\paragraph{Data.} Daily closing prices of the NIFTY 50 (Yahoo Finance ticker \texttt{\textasciicircum NSEI}), 5 January 2015 to 31 December 2025: 2{,}707 log returns. The first 500 returns are used only to initialise the first window, so the \textbf{out-of-sample test period} is 19 January 2017 to 31 December 2025 ($T=2{,}207$ days), identical for all models.
+
+\paragraph{Design.} Each model forecasts the next-day VaR at 95\% and 99\% using only the previous 500 returns. EWMA is initialised on the first 50 observations of each window. GARCH parameters are re-estimated every 20 trading days and held fixed in between, while the variance recursion is updated daily. FHS uses the same fitted GARCH as model (4). The sample includes the COVID-19 crash of March 2020, so it is a hard test.
+
+\section{Results}\label{sec:results}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{../figures/fig3_var_comparison.png}
+\caption{99\% VaR forecasts against realised returns. HS (grey) is a staircase that jumps after the 2020 crash and stays high for two years, while EWMA and FHS spike immediately and decay.}
+\label{fig:var}
+\end{figure}
+
+\begin{table}[H]
+\centering\small
+\caption{Backtest results at the 95\% level (target exception rate 5\%). $p$-values from Kupiec (POF), Christoffersen independence (IND) and joint conditional coverage (CC). The decision is based on CC at 5\%.}
+\begin{tabular}{lrrrrrrl}
+\toprule
+Model & Exc. & Rate \% & Avg VaR \% & $p_{\text{POF}}$ & $p_{\text{IND}}$ & $p_{\text{CC}}$ & Verdict\\
+\midrule
+Historical Sim. & 105 & 4.76 & 1.49 & 0.598 & 0.013 & 0.041 & \textbf{Reject} \\
+Normal (var-cov) & 95 & 4.30 & 1.61 & 0.125 & 0.003 & 0.003 & \textbf{Reject} \\
+EWMA ($\lambda=0.94$) & 121 & 5.48 & 1.48 & 0.305 & 0.195 & 0.256 & Pass \\
+GARCH(1,1)-$t$ & 150 & 6.80 & 1.32 & 0.000 & 0.069 & 0.000 & \textbf{Reject} \\
+Filtered HS & 121 & 5.48 & 1.46 & 0.305 & 0.045 & 0.079 & Pass \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering\small
+\caption{Backtest results at the 99\% level (target exception rate 1\%, about 22 expected exceptions).}
+\begin{tabular}{lrrrrrrl}
+\toprule
+Model & Exc. & Rate \% & Avg VaR \% & $p_{\text{POF}}$ & $p_{\text{IND}}$ & $p_{\text{CC}}$ & Verdict\\
+\midrule
+Historical Sim. & 26 & 1.18 & 2.81 & 0.414 & 0.000 & 0.001 & \textbf{Reject} \\
+Normal (var-cov) & 36 & 1.63 & 2.30 & 0.006 & 0.002 & 0.000 & \textbf{Reject} \\
+EWMA ($\lambda=0.94$) & 39 & 1.77 & 2.09 & 0.001 & 0.721 & 0.004 & \textbf{Reject} \\
+GARCH(1,1)-$t$ & 38 & 1.72 & 2.15 & 0.002 & 0.686 & 0.008 & \textbf{Reject} \\
+Filtered HS & 30 & 1.36 & 2.34 & 0.108 & 0.426 & 0.200 & Pass \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Coverage (how many exceptions).} At 95\%, HS and Normal are close to target (4.8\% and 4.3\%), EWMA and FHS slightly above (5.5\%), and GARCH-$t$ clearly over (6.8\%, rejected by Kupiec at $p<0.001$). At 99\%, \emph{every} model has more exceptions than the 22 expected. HS (26) and FHS (30) are not rejected by Kupiec, while Normal (36), EWMA (39) and GARCH-$t$ (38) are. The normal and EWMA models are hit hardest because both assume thin tails.
+
+\paragraph{Independence (when they happen).} This is where HS fails. At 99\%, the probability of an exception the day after an exception is $15.4\%$ against $1.0\%$ after a calm day ($p_{\text{IND}}<0.001$). The volatility-adaptive models bring the post-exception probability down to $2.6$--$3.3\%$ and none is rejected at 99\%. Intuitively, HS is slow, so once a crash starts, the VaR stays too low for several consecutive days.
+
+\paragraph{Joint test.} Only \textbf{FHS} is not rejected on conditional coverage at both levels ($p_{\text{CC}}=0.079$ at 95\%, $0.200$ at 99\%). EWMA passes at 95\% only ($0.256$) and fails at 99\%; HS, Normal and GARCH-$t$ fail at both.
+
+\paragraph{Cost of safety.} A VaR can be made ``safe'' by making it huge. HS has the largest average 99\% VaR (2.81\%). FHS achieves better conditional coverage with an average of 2.34\%, a reduction of about 17\%, which would translate directly into lower capital held against market risk.
+
+\begin{table}[H]
+\centering\small
+\caption{Mean quantile (tick) loss in basis points of return; lower is better.}
+\begin{tabular}{lrr}
+\toprule
+Model & 95\% VaR & 99\% VaR\\
+\midrule
+Historical Sim. & 12.451 & 4.881 \\
+Normal (var-cov) & 12.410 & 4.693 \\
+EWMA ($\lambda=0.94$) & 11.249 & 3.801 \\
+GARCH(1,1)-$t$ & 11.322 & 3.638 \\
+Filtered HS & 11.282 & 3.683 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On quantile loss the three volatility-adaptive models (EWMA, GARCH-$t$, FHS) are clearly better than HS and Normal, particularly at 99\% (about 3.6--3.8bp against 4.7--4.9bp). Among the three adaptive models the differences are small, and I do not test them formally (see limitations).
+
+\paragraph{Where the exceptions occur.} Table~\ref{tab:year} shows that exceptions are concentrated in 2018, 2020 and 2024.
+\begin{table}[H]
+\centering\small
+\caption{Number of 99\% exceptions by calendar year.}\label{tab:year}
+\begin{tabular}{lrrrrrr}
+\toprule
+Year & HS & Normal & EWMA & GARCH-$t$ & FHS & Days\\
+\midrule
+2017 & 0 & 0 & 2 & 1 & 1 & 235 \\
+2018 & 7 & 9 & 4 & 6 & 6 & 245 \\
+2019 & 2 & 2 & 1 & 1 & 1 & 241 \\
+2020 & 12 & 15 & 13 & 14 & 11 & 250 \\
+2021 & 0 & 1 & 5 & 4 & 2 & 248 \\
+2022 & 0 & 3 & 4 & 3 & 1 & 248 \\
+2023 & 0 & 0 & 3 & 1 & 0 & 245 \\
+2024 & 3 & 4 & 5 & 6 & 6 & 246 \\
+2025 & 2 & 2 & 2 & 2 & 2 & 249 \\
+\midrule
+Total & 26 & 36 & 39 & 38 & 30 & 2207 \\
+\bottomrule
+\end{tabular}
+\end{table}
+In 2020 (250 trading days) all five models record 11--15 exceptions, i.e.\ the \emph{red zone} of the Basel traffic light. By contrast, over the last 250 days of the sample every model has just 2 exceptions (green zone). No model foresaw the speed of the March 2020 collapse. Figure~\ref{fig:covid} zooms in.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{../figures/fig4_covid_zoom.png}
+\caption{2020: exceptions (dots) of HS and FHS at 99\%. FHS reacts within days, but the first crash days still breach any model.}
+\label{fig:covid}
+\end{figure}
+
+\section{Discussion}\label{sec:discussion}
+\paragraph{Why does FHS do best?} The data have both fat tails and volatility clustering. HS captures the first and misses the second, EWMA and the Normal model capture the second (or neither) but impose thin tails, and GARCH-$t$ captures both but through a parametric tail whose shape is estimated imprecisely (the estimated $\nu$ ranges from 4.7 to 22 across windows). FHS lets the data decide the tail shape \emph{after} removing the volatility changes, which makes the residual sample closer to i.i.d. and hence a better basis for an empirical quantile.
+
+\paragraph{Why does GARCH-$t$ over-shoot at 95\%?} Two effects are plausible. First, as noted in Section~\ref{sec:theory}, the unit-variance $t$ quantile is slightly smaller than the normal one at 5\% (and the fitted $\nu$ is often high), which lowers VaR in calm periods. Second, parameters are unstable across windows (the estimated persistence $\alpha+\beta$ ranges from 0.44 to 0.99), so some windows give poor volatility forecasts. I have not isolated which effect dominates; that would need a separate experiment (for example fixing $\nu$ or using a longer window).
+
+\paragraph{Does ``pass'' mean ``correct''?} No. FHS has 30 exceptions at 99\% against 22 expected (1.36\%). That is not statistically distinguishable from 1\% ($p=0.108$), but the test has low power, so a modest under-estimate of tail risk cannot be excluded. Equally, EWMA's 95\% result is a failure to reject, not proof of correctness.
+
+\paragraph{Limitations.}
+\begin{itemize}[nosep]
+\item One index, one horizon (1 day), one window length (500 days). Results could differ for individual stocks, other markets or a different window.
+\item Only VaR is studied, not Expected Shortfall, and the tail \emph{beyond} VaR is not evaluated.
+\item Exceptions are few at 99\% (22--39), so tests have low power, and I run many tests without a multiple-testing correction.
+\item Models are compared through separate backtests and quantile loss, but no formal pairwise test (for example Diebold--Mariano or Giacomini--White) is applied. Differences among EWMA, GARCH-$t$ and FHS on quantile loss should not be over-interpreted.
+\item GARCH parameters are re-estimated only every 20 days, and the mean is held constant. Asymmetric models (GJR-GARCH, EGARCH), which capture the leverage effect, are not included.
+\item Returns are close-to-close, ignoring intraday risk, and the index is a proxy for a portfolio, not an actual book.
+\end{itemize}
+
+\section{Conclusion}
+On 2{,}207 out-of-sample days of the NIFTY 50, the model that keeps the data's own tail shape but rescales it by a time-varying volatility forecast (FHS) is the only one not rejected on conditional coverage at both the 95\% and 99\% levels, and it needs less capital than plain HS. Static models (HS, Normal) fail because they react slowly to volatility regimes, and thin-tailed adaptive models (EWMA) fail at 99\% because they under-state extreme risk. All models breach heavily during the 2020 crash. The practical lessons are to test conditional coverage and not just exception counts, to treat backtest results as evidence rather than proof, and to extend the analysis to Expected Shortfall and asymmetric volatility models.
+
+\section*{References}
+\begin{small}
+\begin{enumerate}[nosep,label={[\arabic*]}]
+\item Artzner, P., Delbaen, F., Eber, J.-M. and Heath, D. (1999). Coherent measures of risk. \emph{Mathematical Finance}, 9(3), 203--228.
+\item Barone-Adesi, G., Giannopoulos, K. and Vosper, L. (1999). VaR without correlations for portfolios of derivative securities. \emph{Journal of Futures Markets}, 19(5), 583--602.
+\item Bollerslev, T. (1986). Generalized autoregressive conditional heteroskedasticity. \emph{Journal of Econometrics}, 31(3), 307--327.
+\item Christoffersen, P. (1998). Evaluating interval forecasts. \emph{International Economic Review}, 39(4), 841--862.
+\item Engle, R. (1982). Autoregressive conditional heteroscedasticity with estimates of the variance of United Kingdom inflation. \emph{Econometrica}, 50(4), 987--1007.
+\item J.P.\ Morgan/Reuters (1996). \emph{RiskMetrics Technical Document}, 4th ed.
+\item Kupiec, P. (1995). Techniques for verifying the accuracy of risk measurement models. \emph{Journal of Derivatives}, 3(2), 73--84.
+\item Basel Committee on Banking Supervision (1996). \emph{Supervisory framework for the use of ``backtesting'' in conjunction with the internal models approach to market risk capital requirements}.
+\end{enumerate}
+\end{small}
+
+\appendix
+\section{Viva guide: how to explain your own paper}
+\begin{small}
+\begin{description}[style=nextline,leftmargin=1.2em,itemsep=4pt]
+\item[Why log returns?] They add over time, are symmetric around zero in scale, and are the standard in volatility models. For daily data they are almost identical to simple returns.
+\item[Why a 500-day window?] A trade-off: a short window reacts fast but is noisy, a long one is stable but slow. 500 days (about two years) is a common compromise, and the Basel framework requires at least one year of data.
+\item[Why do exceptions \emph{cluster} in HS?] Because HS treats returns as i.i.d. and so its VaR barely moves when volatility jumps. A crash day makes the next crash day more likely, but HS does not know that.
+\item[What does the Kupiec test actually test?] Only that the \emph{fraction} of exceptions equals $p$. It is a likelihood-ratio test of a Binomial proportion.
+\item[What does Christoffersen add?] It checks whether yesterday's exception changes the chance of today's. If $\pi_{11}\gg\pi_{01}$, exceptions cluster.
+\item[Why use $\chi^2$ distributions?] Likelihood-ratio statistics $-2\ln(\text{restricted}/\text{unrestricted})$ are asymptotically $\chi^2$ with degrees of freedom equal to the number of restrictions: 1 for each single test, 2 for the joint one.
+\item[Why does EWMA fail at 99\% but pass at 95\%?] It adapts well to volatility (good independence) but assumes normal innovations, so the extreme tail is too thin. At 95\% the normal quantile is adequate; at 99\% it is not.
+\item[Why is FHS the best here?] It combines time-varying volatility (from GARCH) with an empirical, fat-tailed shape (from the residuals), avoiding both HS's slowness and the parametric models' tail assumptions.
+\item[What is the weakest part of the study?] Low power at 99\% (about 22 expected exceptions), a single index and window, and no formal pairwise model comparison. State this up front.
+\item[What would you do next?] Add Expected Shortfall and its backtests, asymmetric GARCH (GJR/EGARCH), multi-day horizons, a longer and a shorter window as robustness checks, and a pairwise Diebold--Mariano or Giacomini--White comparison.
+\item[Which results should you not overstate?] That FHS is ``correct'' (it only fails to be rejected) and that GARCH-$t$ is ``bad'' (it fails at 95\% for reasons I did not isolate).
+\end{description}
+\end{small}
+
+\section{Reproducibility}
+Code (Python 3; \texttt{numpy}, \texttt{pandas}, \texttt{scipy}, \texttt{arch}, \texttt{matplotlib}) is in the repository folder \texttt{code/}, run in order: \texttt{01\_data.py} (data), \texttt{02\_var\_models.py} (five models), \texttt{03\_backtests.py} (tests), \texttt{04\_figures.py}, \texttt{05\_make\_tables.py}. All outputs are written to \texttt{results/} and \texttt{figures/}. The historical-simulation model and the Kupiec and Christoffersen tests were written first and reproduce exactly (105 and 26 exceptions at 95\% and 99\%).
+
+\end{document}
